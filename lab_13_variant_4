@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass
+from random import Random
+from statistics import median
+from threading import Lock
+from time import perf_counter, sleep
+from typing import Callable, Iterable, Sequence
+
+
+@dataclass(frozen=True)
+class LoanRecord:
+    reader_id: str
+    book_code: str
+    days_held: int
+    allowed_days: int
+    returned: bool
+
+
+@dataclass(frozen=True)
+class ReaderSummary:
+    total_loans: int
+    overdue_count: int
+    overdue_days_total: int
+    active_debts: int
+
+
+def validate_record(record: LoanRecord) -> None:
+    if not isinstance(record, LoanRecord):
+        raise TypeError(f"Ожидался LoanRecord, получено: {type(record).__name__}")
+    if not record.reader_id or not record.book_code:
+        raise ValueError("Пустые идентификаторы читателя или книги.")
+    if record.days_held < 0:
+        raise ValueError(f"Отрицательный срок хранения: {record.days_held}")
+    if record.allowed_days <= 0:
+        raise ValueError(f"Некорректный лимит срока: {record.allowed_days}")
+
+
+def generate_library_records(count: int = 120_000, seed: int = 13) -> list[LoanRecord]:
+    rng = Random(seed)
+    return [
+        LoanRecord(
+            reader_id=f"R-{rng.randrange(1, 2_501):04d}",
+            book_code=f"BK-{rng.randrange(1, 501):03d}",
+            days_held=rng.randint(1, 45),
+            allowed_days=rng.choice((14, 21, 30)),
+            returned=rng.random() < 0.78,
+        )
+        for _ in range(count)
+    ]
+
+
+def split_into_blocks(records: Sequence[LoanRecord], block_size: int) -> list[list[LoanRecord]]:
+    if block_size <= 0:
+        raise ValueError("Размер блока должен быть положительным.")
+    return [list(records[i : i + block_size]) for i in range(0, len(records), block_size)]
+
+
+def process_loan_block(block: Sequence[LoanRecord]) -> dict[str, ReaderSummary]:
+    grouped: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    for r in block:
+        validate_record(r)
+        overdue = max(0, r.days_held - r.allowed_days)
+        s = grouped[r.reader_id]
+        s[0] += 1
+        s[1] += int(overdue > 0)
+        s[2] += overdue
+        s[3] += int(not r.returned and overdue > 0)
+
+    return {
+        rid: ReaderSummary(*vals)
+        for rid, vals in grouped.items()
+    }
+
+
+def io_process_loan_block(block: Sequence[LoanRecord]) -> dict[str, ReaderSummary]:
+    sleep(0.05)
+    return process_loan_block(block)
+
+
+def combine_reader_summaries(
+    parts: Iterable[dict[str, ReaderSummary]],
+) -> tuple[int, int, int, int, dict[str, ReaderSummary]]:
+    merged: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    for part in parts:
+        for rid, s in part.items():
+            m = merged[rid]
+            m[0] += s.total_loans
+            m[1] += s.overdue_count
+            m[2] += s.overdue_days_total
+            m[3] += s.active_debts
+
+    by_reader = {rid: ReaderSummary(*vals) for rid, vals in sorted(merged.items())}
+    return (
+        sum(s.total_loans for s in by_reader.values()),
+        sum(s.overdue_count for s in by_reader.values()),
+        sum(s.overdue_days_total for s in by_reader.values()),
+        sum(s.active_debts for s in by_reader.values()),
+        by_reader,
+    )
+
+
+def run_pipeline(
+    blocks: Sequence[Sequence[LoanRecord]],
+    worker_fn: Callable[[Sequence[LoanRecord]], dict[str, ReaderSummary]],
+    pool_cls: type[ThreadPoolExecutor] | type[ProcessPoolExecutor] | None = None,
+    max_workers: int = 2,
+) -> tuple[int, int, int, int, dict[str, ReaderSummary]]:
+    if max_workers < 1:
+        raise ValueError("Число работников должно быть >= 1.")
+    if pool_cls is None:
+        parts = list(map(worker_fn, blocks))
+    else:
+        with pool_cls(max_workers=max_workers) as executor:
+            parts = list(executor.map(worker_fn, blocks))
+    return combine_reader_summaries(parts)
+
+
+def benchmark_model(
+    blocks: Sequence[Sequence[LoanRecord]],
+    worker_fn: Callable[[Sequence[LoanRecord]], dict[str, ReaderSummary]],
+    pool_cls: type[ThreadPoolExecutor] | type[ProcessPoolExecutor] | None = None,
+    max_workers: int = 2,
+    repeats: int = 3,
+) -> tuple[tuple[int, int, int, int, dict[str, ReaderSummary]], list[float], float]:
+    timings: list[float] = []
+    res = None
+    for _ in range(repeats):
+        t0 = perf_counter()
+        res = run_pipeline(blocks, worker_fn, pool_cls, max_workers)
+        timings.append(perf_counter() - t0)
+    assert res is not None
+    return res, timings, median(timings)
+
+
+class BookReservationDesk:
+    def __init__(self, total_copies: int) -> None:
+        if total_copies < 0:
+            raise ValueError("Число экземпляров не может быть отрицательным.")
+        self._available = total_copies
+        self._lock = Lock()
+
+    @property
+    def available(self) -> int:
+        with self._lock:
+            return self._available
+
+    def try_reserve(self, reader_id: str) -> tuple[str, bool]:
+        with self._lock:
+            if self._available == 0:
+                return reader_id, False
+            self._available -= 1
+            return reader_id, True
+
+
+def simulate_reservation(
+    total_copies: int = 5,
+    requests_count: int = 25,
+    max_workers: int = 4,
+) -> tuple[int, int]:
+    desk = BookReservationDesk(total_copies)
+    readers = [f"R-{i:04d}" for i in range(1, requests_count + 1)]
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        results = list(executor.map(desk.try_reserve, readers))
+
+    accepted = sum(1 for _, ok in results if ok)
+    remaining = desk.available
+    expected = min(total_copies, requests_count)
+    assert accepted == expected and remaining == total_copies - expected
+    return accepted, remaining
+
+
+def run_tests() -> None:
+    assert run_pipeline([], process_loan_block)[:4] == (0, 0, 0, 0)
+
+    single = [LoanRecord("R-0001", "BK-001", 20, 14, False)]
+    assert run_pipeline([single], process_loan_block)[:4] == (1, 1, 6, 1)
+
+    sample = [
+        LoanRecord("R-0001", "BK-001", 10, 14, True),
+        LoanRecord("R-0001", "BK-002", 19, 14, True),
+        LoanRecord("R-0002", "BK-003", 25, 21, False),
+        LoanRecord("R-0001", "BK-004", 35, 30, False),
+    ]
+    blocks = [sample[:1], [], sample[1:3], sample[3:]]
+    r_seq = run_pipeline(blocks, process_loan_block)
+    r_thr = run_pipeline(blocks, process_loan_block, ThreadPoolExecutor, 2)
+    r_prc = run_pipeline(blocks, process_loan_block, ProcessPoolExecutor, 2)
+    assert r_seq[:4] == (4, 3, 14, 2)
+    assert r_seq[4]["R-0001"] == ReaderSummary(3, 2, 10, 1)
+    assert r_seq == r_thr == r_prc
+
+    acc, rem = simulate_reservation(total_copies=5, requests_count=20, max_workers=4)
+    assert acc == 5 and rem == 0
+
+    try:
+        bad = [LoanRecord("R-0009", "BK-999", -1, 14, False)]
+        run_pipeline([bad], process_loan_block, ProcessPoolExecutor, 2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Ожидалось исключение ValueError")
+
+
+def main() -> None:
+    run_tests()
+    print("Тесты пройдены.\n")
+
+    blocks = split_into_blocks(generate_library_records(120_000, seed=13), 15_000)
+    expected = run_pipeline(blocks, process_loan_block)
+
+    cpu_runs = [
+        ("CPU seq", process_loan_block, None, 1),
+        ("CPU proc w=1", process_loan_block, ProcessPoolExecutor, 1),
+        ("CPU proc w=2", process_loan_block, ProcessPoolExecutor, 2),
+        ("CPU proc w=4", process_loan_block, ProcessPoolExecutor, 4),
+    ]
+    for title, fn, pool, w in cpu_runs:
+        res, times, med = benchmark_model(blocks, fn, pool, w, repeats=3)
+        assert res == expected
+        print(f"{title:15s} | {[round(t, 4) for t in times]} | med={med:.4f}s")
+
+    print("Итог:", expected[:4], "читателей:", len(expected[4]), "\n")
+
+    io_runs = [
+        ("I/O seq", io_process_loan_block, None, 1),
+        ("I/O thr w=2", io_process_loan_block, ThreadPoolExecutor, 2),
+        ("I/O thr w=4", io_process_loan_block, ThreadPoolExecutor, 4),
+    ]
+    for title, fn, pool, w in io_runs:
+        res, times, med = benchmark_model(blocks, fn, pool, w, repeats=3)
+        assert res == expected
+        print(f"{title:15s} | {[round(t, 4) for t in times]} | med={med:.4f}s")
+
+    acc, rem = simulate_reservation(total_copies=5, requests_count=25, max_workers=4)
+    print(f"\nБронь книг: выдано={acc}, осталось={rem}")
+
+
+if __name__ == "__main__":
+    main()
