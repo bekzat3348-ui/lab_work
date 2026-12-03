@@ -1,0 +1,311 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+import csv
+from datetime import date
+import io
+from typing import Callable
+
+
+FinePolicy = Callable[[int], float]
+
+
+@dataclass(frozen=True)
+class LoanRecord:
+    loan_id: int
+    reader_name: str
+    book_title: str
+    due_date: date
+    return_date: date | None
+
+    def __post_init__(self) -> None:
+        if type(self.loan_id) is not int or self.loan_id <= 0:
+            raise ValueError("loan_id должен быть положительным целым числом")
+        if not isinstance(self.reader_name, str) or not self.reader_name.strip():
+            raise ValueError("Имя читателя не задано")
+        if not isinstance(self.book_title, str) or not self.book_title.strip():
+            raise ValueError("Название книги не задано")
+        if not isinstance(self.due_date, date) or type(self.due_date) is not date:
+            raise ValueError("due_date должен быть объектом datetime.date")
+        if self.return_date is not None and (
+            not isinstance(self.return_date, date) or type(self.return_date) is not date
+        ):
+            raise ValueError("return_date должен быть datetime.date или None")
+        if self.return_date is not None and self.return_date < self.due_date:
+            raise ValueError("Дата возврата не может быть раньше даты срока")
+
+
+def overdue_days(loan: LoanRecord, as_of_date: date) -> int:
+    if not isinstance(as_of_date, date) or type(as_of_date) is not date:
+        raise ValueError("as_of_date должен быть объектом datetime.date")
+
+    effective_date = loan.return_date if loan.return_date is not None else as_of_date
+    delta_days = (effective_date - loan.due_date).days
+    return max(0, delta_days)
+
+
+def standard_fine_policy(days: int) -> float:
+    if type(days) is not int or days < 0:
+        raise ValueError("Число дней просрочки должно быть неотрицательным целым")
+    return float(days) * 10.0
+
+
+def grace_and_step_fine_policy(days: int) -> float:
+    if type(days) is not int or days < 0:
+        raise ValueError("Число дней просрочки должно быть неотрицательным целым")
+    if days <= 3:
+        return 0.0
+    normal_days = min(days, 7) - 3
+    extra_days = max(0, days - 7)
+    return float(normal_days * 10 + extra_days * 20)
+
+
+def calculate_fines(
+    loans: tuple[LoanRecord, ...] | list[LoanRecord],
+    as_of_date: date,
+    fine_policy: FinePolicy = standard_fine_policy,
+) -> list[tuple[int, str, str, int, float]]:
+    if not callable(fine_policy):
+        raise ValueError("fine_policy должна быть вызываемым объектом")
+
+    seen_ids: set[int] = set()
+    overdue_rows: list[tuple[int, str, str, int, float]] = []
+
+    for loan in loans:
+        if not isinstance(loan, LoanRecord):
+            raise ValueError("Элемент коллекции должен быть экземпляром LoanRecord")
+        if loan.loan_id in seen_ids:
+            raise ValueError(f"Повторяющийся loan_id: {loan.loan_id}")
+        seen_ids.add(loan.loan_id)
+
+        days = overdue_days(loan, as_of_date)
+        if days > 0:
+            fine = fine_policy(days)
+            if type(fine) not in (int, float) or fine < 0:
+                raise ValueError("Штраф должен быть неотрицательным числом")
+            overdue_rows.append(
+                (loan.loan_id, loan.reader_name, loan.book_title, days, float(fine))
+            )
+
+    return sorted(overdue_rows, key=lambda item: (-item[4], item[0]))
+
+
+def group_fines_by_reader(
+    loans: tuple[LoanRecord, ...] | list[LoanRecord],
+    as_of_date: date,
+    fine_policy: FinePolicy = standard_fine_policy,
+) -> list[tuple[str, int, int, float]]:
+    rows = calculate_fines(loans, as_of_date, fine_policy)
+    grouped_days: dict[str, int] = defaultdict(int)
+    grouped_count: dict[str, int] = defaultdict(int)
+    grouped_fine: dict[str, float] = defaultdict(float)
+
+    for _, reader_name, _, days, fine in rows:
+        grouped_count[reader_name] += 1
+        grouped_days[reader_name] += days
+        grouped_fine[reader_name] += fine
+
+    summary = [
+        (
+            reader,
+            grouped_count[reader],
+            grouped_days[reader],
+            grouped_fine[reader],
+        )
+        for reader in grouped_fine
+    ]
+    return sorted(summary, key=lambda item: (-item[3], item[0]))
+
+
+def _parse_iso_date(raw_value: str, field_name: str) -> date:
+    cleaned = raw_value.strip()
+    if not cleaned:
+        raise ValueError(f"Поле '{field_name}' не задано")
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Некорректная дата в поле '{field_name}': '{raw_value}'") from exc
+
+
+def parse_loans_csv(csv_text: str) -> tuple[LoanRecord, ...]:
+    if not isinstance(csv_text, str):
+        raise ValueError("Входной CSV должен быть строкой")
+
+    reader = csv.DictReader(io.StringIO(csv_text))
+    expected_fields = ["loan_id", "reader_name", "book_title", "due_date", "return_date"]
+    if reader.fieldnames != expected_fields:
+        raise ValueError("Неверный заголовок CSV")
+
+    records: list[LoanRecord] = []
+    for line_number, row in enumerate(reader, start=2):
+        try:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError("Неверное число полей в строке")
+
+            raw_id = row["loan_id"].strip()
+            if not raw_id:
+                raise ValueError("Поле 'loan_id' не задано")
+            try:
+                loan_id = int(raw_id)
+            except ValueError as exc:
+                raise ValueError(f"Некорректный loan_id: '{row['loan_id']}'") from exc
+
+            reader_name = row["reader_name"].strip()
+            book_title = row["book_title"].strip()
+            due_date = _parse_iso_date(row["due_date"], "due_date")
+
+            raw_return = row["return_date"].strip()
+            return_date = _parse_iso_date(raw_return, "return_date") if raw_return else None
+
+            records.append(
+                LoanRecord(
+                    loan_id=loan_id,
+                    reader_name=reader_name,
+                    book_title=book_title,
+                    due_date=due_date,
+                    return_date=return_date,
+                )
+            )
+        except ValueError as error:
+            raise ValueError(f"Запись {line_number}: {error}") from error
+
+    return tuple(records)
+
+
+def expect_error(action: Callable[[], object]) -> None:
+    try:
+        action()
+    except ValueError:
+        return
+    raise AssertionError("Ожидалась ошибка ValueError")
+
+
+def run_tests() -> None:
+    as_of = date(2026, 5, 20)
+
+    r1 = LoanRecord(10, "Алия", "Алгоритмы", date(2026, 5, 10), date(2026, 5, 15))
+    r2 = LoanRecord(5, "Дамир", "Сети", date(2026, 5, 10), None)
+    r3 = LoanRecord(12, "Алия", "Базы данных", date(2026, 5, 12), None)
+    r4 = LoanRecord(20, "Мадина", "Python", date(2026, 5, 20), None)
+    r5 = LoanRecord(21, "Тимур", "Linux", date(2026, 5, 18), None)
+
+    assert calculate_fines((), as_of, standard_fine_policy) == []
+    assert group_fines_by_reader((), as_of, standard_fine_policy) == []
+
+    assert overdue_days(r4, as_of) == 0
+    assert calculate_fines((r4,), as_of, standard_fine_policy) == []
+
+    assert overdue_days(r1, as_of) == 5
+    assert overdue_days(r2, as_of) == 10
+
+    r_eq_a = LoanRecord(30, "Читатель А", "Книга 1", date(2026, 5, 15), None)
+    r_eq_b = LoanRecord(25, "Читатель Б", "Книга 2", date(2026, 5, 15), None)
+    fines_eq = calculate_fines((r_eq_a, r_eq_b), as_of, standard_fine_policy)
+    assert [item[0] for item in fines_eq] == [25, 30]
+
+    std_fines = calculate_fines((r1, r2, r5), as_of, standard_fine_policy)
+    step_fines = calculate_fines((r1, r2, r5), as_of, grace_and_step_fine_policy)
+    assert std_fines == [
+        (5, "Дамир", "Сети", 10, 100.0),
+        (10, "Алия", "Алгоритмы", 5, 50.0),
+        (21, "Тимур", "Linux", 2, 20.0),
+    ]
+    assert step_fines == [
+        (5, "Дамир", "Сети", 10, 140.0),
+        (10, "Алия", "Алгоритмы", 5, 20.0),
+        (21, "Тимур", "Linux", 2, 0.0),
+    ]
+
+    snapshot = (r1, r2, r3, r4, r5)
+    first_call = calculate_fines(snapshot, as_of, grace_and_step_fine_policy)
+    second_call = calculate_fines(snapshot, as_of, grace_and_step_fine_policy)
+    assert first_call == second_call
+    assert snapshot == (r1, r2, r3, r4, r5)
+
+    grouped = group_fines_by_reader((r1, r2, r3), as_of, standard_fine_policy)
+    assert grouped == [
+        ("Алия", 2, 13, 130.0),
+        ("Дамир", 1, 10, 100.0),
+    ]
+
+    expect_error(lambda: LoanRecord(0, "Алия", "Книга", date(2026, 5, 10), None))
+    expect_error(lambda: LoanRecord(1, "   ", "Книга", date(2026, 5, 10), None))
+    expect_error(
+        lambda: LoanRecord(1, "Алия", "Книга", date(2026, 5, 15), date(2026, 5, 10))
+    )
+
+    expect_error(lambda: calculate_fines((r1, r1), as_of, standard_fine_policy))
+
+    expect_error(lambda: parse_loans_csv("id,reader,title\n1,Алия,Книга"))
+    expect_error(
+        lambda: parse_loans_csv(
+            "loan_id,reader_name,book_title,due_date,return_date\n1,Алия,Книга,2026-05-10"
+        )
+    )
+    expect_error(
+        lambda: parse_loans_csv(
+            "loan_id,reader_name,book_title,due_date,return_date\n1,Алия,Книга,not-a-date,"
+        )
+    )
+
+
+def _print_rating_table(
+    title: str,
+    rows: list[tuple[int, str, str, int, float]],
+    grouped: list[tuple[str, int, int, float]],
+) -> None:
+    print(f"=== {title} ===")
+    if not rows:
+        print("Просроченных выдач нет.")
+    else:
+        for loan_id, reader, book, days, fine in rows:
+            print(f"#{loan_id} | {reader} | «{book}» | просрочка: {days} дн. | штраф: {fine:.2f}")
+
+    print("--- Сводка по читателям ---")
+    if not grouped:
+        print("Нет должников.")
+    else:
+        for reader, count, days, total_fine in grouped:
+            print(f"{reader}: просроченных выдач {count}, всего дней {days}, сумма {total_fine:.2f}")
+
+
+def main() -> None:
+    run_tests()
+
+    as_of_date = date(2026, 5, 20)
+    sample_csv = (
+        "loan_id,reader_name,book_title,due_date,return_date\n"
+        "102,Алия,Парадигмы программирования,2026-05-12,2026-05-18\n"
+        "101,Дамир,Операционные системы,2026-05-10,\n"
+        "105,Алия,Компьютерные сети,2026-05-15,\n"
+        "103,Мадина,Базы данных,2026-05-20,\n"
+        "104,Тимур,Алгоритмы,2026-05-18,\n"
+    )
+
+    try:
+        loans = parse_loans_csv(sample_csv)
+        standard_rows = calculate_fines(loans, as_of_date, standard_fine_policy)
+        standard_grouped = group_fines_by_reader(loans, as_of_date, standard_fine_policy)
+
+        step_rows = calculate_fines(loans, as_of_date, grace_and_step_fine_policy)
+        step_grouped = group_fines_by_reader(loans, as_of_date, grace_and_step_fine_policy)
+    except ValueError as error:
+        print("Ошибка данных:", error)
+        return
+
+    _print_rating_table(
+        f"Стандартный тариф на {as_of_date.isoformat()}",
+        standard_rows,
+        standard_grouped,
+    )
+    print()
+    _print_rating_table(
+        f"Тариф с льготным периодом (3 дн.) и прогрессией на {as_of_date.isoformat()}",
+        step_rows,
+        step_grouped,
+    )
+
+
+if __name__ == "__main__":
+    main()
